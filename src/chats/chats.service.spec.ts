@@ -1,6 +1,7 @@
 jest.mock('../whatsapp/whatsapp.service', () => ({
   WhatsAppService: {
-    formatJidFallback: (jid: string) => jid.replace(/@s\.whatsapp\.net$/, '').replace(/@.*$/, ''),
+    formatJidFallback: (jid: string) =>
+      jid.replace(/@s\.whatsapp\.net$/, '').replace(/@.*$/, ''),
   },
   NameSource: {
     PHONE_CONTACT: 'phone_contact',
@@ -29,7 +30,10 @@ describe('ChatsService - Contact Name Resolution', () => {
       },
     };
     mockWhatsApp = {};
-    chatsService = new ChatsService(mockPrisma as PrismaService, mockWhatsApp as WhatsAppService);
+    chatsService = new ChatsService(
+      mockPrisma as PrismaService,
+      mockWhatsApp as WhatsAppService,
+    );
   });
 
   it('prioritizes phone-saved contact name (phone_contact) over WhatsApp self-set pushName', async () => {

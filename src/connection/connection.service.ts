@@ -46,7 +46,8 @@ export class ConnectionService {
     await this.whatsapp.reconnect();
     return {
       success: true,
-      message: 'Reconnect triggered. Baileys will replay recent messages shortly.',
+      message:
+        'Reconnect triggered. Baileys will replay recent messages shortly.',
     };
   }
 }

@@ -1,25 +1,29 @@
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe, Logger } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
-import { IoAdapter } from '@nestjs/platform-socket.io';
+import { ConfiguredIoAdapter } from './common/configured-io.adapter';
+import { createCorsOptions } from './common/cors.util';
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
-  const app = await NestFactory.create(AppModule);
+  const app = await NestFactory.create<NestExpressApplication>(AppModule);
+  const config = app.get(ConfigService);
+
+  // Trust reverse proxy headers (X-Forwarded-Proto, X-Forwarded-For) in production hosts
+  app.set('trust proxy', 1);
 
   // ── CORS ─────────────────────────────────────────────────────────────────
-  // Allow the Flutter app (any origin in dev, restrict in production).
-  app.enableCors({
-    origin: '*', // Update to your Flutter app's origin in production
-    methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'x-api-key', 'Authorization'],
-    credentials: false,
-  });
+  const corsOrigins = config.get<string[]>('cors.origins') ?? [
+    'http://localhost:3001',
+    'http://localhost:3000',
+  ];
+  const allowVercelPreviews =
+    config.get<boolean>('cors.allowVercelPreviews') ?? false;
+  app.enableCors(createCorsOptions(corsOrigins, allowVercelPreviews));
 
   // ── Global Validation Pipe ────────────────────────────────────────────────
-  // Validates all incoming DTOs using class-validator decorators.
-  // whitelist: true strips any properties not defined in DTOs.
-  // forbidNonWhitelisted: true returns 400 if unknown properties are sent.
   app.useGlobalPipes(
     new ValidationPipe({
       whitelist: true,
@@ -30,13 +34,9 @@ async function bootstrap() {
   );
 
   // ── Socket.io Adapter ─────────────────────────────────────────────────────
-  // Replaces the default adapter with the official Socket.io adapter.
-  // Required for @nestjs/websockets to work with socket.io properly.
-  app.useWebSocketAdapter(new IoAdapter(app));
+  app.useWebSocketAdapter(new ConfiguredIoAdapter(app, config));
 
   // ── Route Compatibility Middleware ───────────────────────────────────────
-  // Automatically handles requests both with and without the `/api/v1` prefix
-  // so the Flutter app works whether Server URL is `http://localhost:3001` or `http://localhost:3001/api/v1`.
   app.use((req: any, res: any, next: () => void) => {
     if (!req.url.startsWith('/api/v1') && !req.url.startsWith('/socket.io')) {
       req.url = '/api/v1' + req.url;
@@ -45,20 +45,18 @@ async function bootstrap() {
   });
 
   // ── Graceful Shutdown Hooks ──────────────────────────────────────────────
-  // Ensures NestJS triggers onModuleDestroy hooks (closing DB, Baileys socket,
-  // Socket.io connections) when SIGTERM/SIGINT is received from Docker / Koyeb.
   app.enableShutdownHooks();
 
   // ── Global Prefix ─────────────────────────────────────────────────────────
   app.setGlobalPrefix('api/v1');
 
-  const port = process.env.PORT || 3000;
+  const port = config.get<number>('port') ?? 3000;
   await app.listen(port, '0.0.0.0');
 
   logger.log(`🚀 WhatsApp Backend running on: http://0.0.0.0:${port}/api/v1`);
   logger.log(`📡 WebSocket gateway at: ws://0.0.0.0:${port}`);
   logger.log(
-    `📷 Scan QR code at: GET http://0.0.0.0:${port}/api/v1/connection/qr`,
+    `💬 Portfolio Chat WS namespace: ws://0.0.0.0:${port}/portfolio-chat`,
   );
   logger.log(`💓 Health check at: GET http://0.0.0.0:${port}/health`);
 }

@@ -38,12 +38,8 @@ import type { ConnectionInfo } from '../whatsapp/whatsapp.service';
  * ─────────────────────────────────────────────────────────────────────────────
  */
 @WebSocketGateway({
-  cors: {
-    origin: '*',
-    credentials: false,
-  },
   namespace: '/',
-  transports: ['websocket', 'polling'],
+  transports: ['polling', 'websocket'],
 })
 export class EventsGateway
   implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect

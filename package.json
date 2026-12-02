@@ -24,6 +24,7 @@
     "postinstall": "prisma generate"
   },
   "dependencies": {
+    "@google/genai": "^3.6.1",
     "@hapi/boom": "^10.0.1",
     "@nestjs/common": "^11.0.1",
     "@nestjs/config": "^4.0.4",

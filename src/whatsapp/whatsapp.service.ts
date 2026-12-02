@@ -12,8 +12,12 @@ import makeWASocket, {
   WASocket,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
+  fetchLatestWaWebVersion,
+  generateMessageIDV2,
   isJidBroadcast,
   isJidGroup,
+  isJidNewsletter,
+  jidNormalizedUser,
   proto,
 } from '@whiskeysockets/baileys';
 import { Boom } from '@hapi/boom';
@@ -131,10 +135,22 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Background interval timer to periodically re-assert unavailable presence */
-  private unavailablePresenceTimer: ReturnType<typeof setInterval> | null = null;
+  private unavailablePresenceTimer: ReturnType<typeof setInterval> | null =
+    null;
 
   /** Whether the service is shutting down (prevents reconnect loops) */
   private isShuttingDown = false;
+
+  /** Guards against concurrent connect() calls */
+  private isConnecting = false;
+
+  /** Tracks message IDs sent by our backend to prevent self-chat echo loops */
+  private readonly backendSentMessageIds = new Set<string>();
+  private readonly backendSentOverrides = new Map<
+    string,
+    { fromMe?: boolean; senderJid?: string }
+  >();
+  private readonly MAX_TRACKED_SENT_IDS = 5000;
 
   private readonly authStateDir: string;
   private readonly mediaUploadDir: string;
@@ -199,132 +215,131 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
    * Registers all event listeners and handles credential persistence.
    */
   async connect(): Promise<void> {
+    if (this.isConnecting || this.isShuttingDown) {
+      return;
+    }
+
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
 
-    const { state, saveCreds } = await this.authStore.getAuthState();
-    const { version } = await fetchLatestBaileysVersion();
-
-    this.logger.log(`Connecting with Baileys version: ${version.join('.')}`);
-
-    this.sock = makeWASocket({
-      version,
-      auth: state,
-
-      // ── PRESENCE POLICY ──────────────────────────────────────────────────
-      // markOnlineOnConnect: false — prevents Baileys from calling
-      // sendPresenceUpdate('available') immediately on connection open.
-      // ─────────────────────────────────────────────────────────────────────
-      markOnlineOnConnect: false,
-
-      // Disable link preview generation (not needed, reduces bandwidth)
-      generateHighQualityLinkPreview: false,
-
-      // Suppress verbose Baileys internal logs in production
-      logger: this.createBaileysLogger(),
-
-      // Do not print QR to terminal — we serve it via the REST API instead
-      printQRInTerminal: false,
-    });
-
-    // ── PRESENCE: Suppress 'available' / 'composing', allow 'unavailable' ──
-    //
-    // WHY THIS IS NECESSARY:
-    // By default, WhatsApp server treats an open companion WebSocket as active
-    // ("Online") unless the client explicitly sends `<presence type="unavailable"/>`.
-    //
-    // Here we ensure:
-    // 1. 'available', 'composing', 'recording' are ALWAYS BLOCKED.
-    // 2. 'unavailable' is ALLOWED and forwarded to WhatsApp so the session
-    //    stays in background mode and never marks the account as Online.
-    // ─────────────────────────────────────────────────────────────────────
-    this.sock.sendPresenceUpdate = async (
-      type: any,
-      _jid?: string,
-    ): Promise<void> => {
-      if (type === 'unavailable') {
-        await this.sendUnavailablePresence();
-        return;
-      }
-      // PRESENCE: 'available', 'composing', 'recording' are intentionally blocked.
-      return;
-    };
-
-    // ── PRESENCE: presenceSubscribe is also blocked ───────────────────────
-    this.sock.presenceSubscribe = async (
-      _jid: string,
-      _participants?: string[],
-    ): Promise<void> => {
-      // PRESENCE: intentionally suppressed — presenceSubscribe is never called.
-      this.logger.warn(
-        'PRESENCE GUARD: presenceSubscribe() was called and blocked.',
+    this.isConnecting = true;
+    try {
+      const hasExistingSession = this.authStore.hasCredentials();
+      this.logger.log(
+        hasExistingSession
+          ? 'Existing WhatsApp session found — restoring connection...'
+          : 'No existing WhatsApp session — connecting to generate QR code...',
       );
-      return;
-    };
 
-    // ── Credential persistence ───────────────────────────────────────────
-    this.sock.ev.on('creds.update', saveCreds);
-
-    // ── Connection lifecycle ─────────────────────────────────────────────
-    this.sock.ev.on('connection.update', (update) => {
-      void this.handleConnectionUpdate(update);
-    });
-
-    // ── Incoming & outgoing messages ─────────────────────────────────────
-    this.sock.ev.on('messages.upsert', (upsert) => {
-      void this.handleMessagesUpsert(upsert);
-    });
-
-    // ── Message status updates (delivered, read receipts from others) ────
-    this.sock.ev.on('messages.update', (updates) => {
-      void this.handleMessageStatusUpdates(updates);
-    });
-
-    // ── Chat metadata (names, unread counts, etc.) ───────────────────────
-    this.sock.ev.on('chats.upsert', (chats) => {
-      void this.handleChatsUpsert(chats);
-    });
-
-    this.sock.ev.on('chats.update', (updates) => {
-      void this.handleChatsUpdate(updates);
-    });
-
-    // ── BUG 1: Contact name resolution ───────────────────────────────────
-    // Listen for contact sync events from Baileys. These carry the user's
-    // own saved address-book names — the highest-trust name source.
-    this.sock.ev.on('contacts.upsert', (contacts) => {
-      void this.handleContactsUpsert(contacts);
-    });
-
-    this.sock.ev.on('contacts.update', (updates) => {
-      void this.handleContactsUpdate(updates);
-    });
-
-    // ── Initial History Sync ──────────────────────────────────────────────
-    // When companion session connects/syncs, Baileys emits messaging-history.set
-    // containing contacts, chats, and recent messages.
-    (this.sock.ev as any).on('messaging-history.set', ({ contacts, chats }: any) => {
-      if (contacts && Array.isArray(contacts) && contacts.length > 0) {
-        this.logger.log(`Received messaging-history.set with ${contacts.length} contacts.`);
-        void this.handleContactsUpsert(contacts);
+      const { state, saveCreds } = await this.authStore.getAuthState();
+      const {
+        version: liveVersion,
+        isLatest,
+        error,
+      } = await fetchLatestWaWebVersion();
+      let version = liveVersion;
+      if (!isLatest) {
+        this.logger.warn(
+          `Failed to fetch live WhatsApp Web version (${(error as Error)?.message ?? 'unknown error'}); falling back to fetchLatestBaileysVersion().`,
+        );
+        ({ version } = await fetchLatestBaileysVersion());
       }
-      if (chats && Array.isArray(chats) && chats.length > 0) {
+
+      this.logger.log(
+        `Connecting with WhatsApp Web version: ${version.join('.')}`,
+      );
+
+      this.sock = makeWASocket({
+        version,
+        auth: state,
+
+        // ── PRESENCE POLICY ──────────────────────────────────────────────────
+        // markOnlineOnConnect: false — prevents Baileys from calling
+        // sendPresenceUpdate('available') immediately on connection open.
+        // ─────────────────────────────────────────────────────────────────────
+        markOnlineOnConnect: false,
+
+        // Disable link preview generation (not needed, reduces bandwidth)
+        generateHighQualityLinkPreview: false,
+
+        // Suppress verbose Baileys internal logs in production
+        logger: this.createBaileysLogger(),
+
+        // Do not print QR to terminal — we serve it via the REST API instead
+        printQRInTerminal: false,
+      });
+
+      // ── Credential persistence ───────────────────────────────────────────
+      this.sock.ev.on('creds.update', saveCreds);
+
+      // ── Connection lifecycle ─────────────────────────────────────────────
+      this.sock.ev.on('connection.update', (update) => {
+        void this.handleConnectionUpdate(update);
+      });
+
+      // ── Incoming & outgoing messages ─────────────────────────────────────
+      this.sock.ev.on('messages.upsert', (upsert) => {
+        void this.handleMessagesUpsert(upsert);
+      });
+
+      // ── Message status updates (delivered, read receipts from others) ────
+      this.sock.ev.on('messages.update', (updates) => {
+        void this.handleMessageStatusUpdates(updates);
+      });
+
+      // ── Chat metadata (names, unread counts, etc.) ───────────────────────
+      this.sock.ev.on('chats.upsert', (chats) => {
         void this.handleChatsUpsert(chats);
-      }
-    });
+      });
 
-    // ── BUG 1: Group name resolution ─────────────────────────────────────
-    // Group subjects (names) come from these events and are stored in the
-    // Contact table under nameSource='group_subject'.
-    this.sock.ev.on('groups.upsert', (groups) => {
-      void this.handleGroupsUpsert(groups);
-    });
+      this.sock.ev.on('chats.update', (updates) => {
+        void this.handleChatsUpdate(updates);
+      });
 
-    this.sock.ev.on('groups.update', (updates) => {
-      void this.handleGroupsUpdate(updates);
-    });
+      // ── BUG 1: Contact name resolution ───────────────────────────────────
+      // Listen for contact sync events from Baileys. These carry the user's
+      // own saved address-book names — the highest-trust name source.
+      this.sock.ev.on('contacts.upsert', (contacts) => {
+        void this.handleContactsUpsert(contacts);
+      });
+
+      this.sock.ev.on('contacts.update', (updates) => {
+        void this.handleContactsUpdate(updates);
+      });
+
+      // ── Initial History Sync ──────────────────────────────────────────────
+      // When companion session connects/syncs, Baileys emits messaging-history.set
+      // containing contacts, chats, and recent messages.
+      (this.sock.ev as any).on(
+        'messaging-history.set',
+        ({ contacts, chats }: any) => {
+          if (contacts && Array.isArray(contacts) && contacts.length > 0) {
+            this.logger.log(
+              `Received messaging-history.set with ${contacts.length} contacts.`,
+            );
+            void this.handleContactsUpsert(contacts);
+          }
+          if (chats && Array.isArray(chats) && chats.length > 0) {
+            void this.handleChatsUpsert(chats);
+          }
+        },
+      );
+
+      // ── BUG 1: Group name resolution ─────────────────────────────────────
+      // Group subjects (names) come from these events and are stored in the
+      // Contact table under nameSource='group_subject'.
+      this.sock.ev.on('groups.upsert', (groups) => {
+        void this.handleGroupsUpsert(groups);
+      });
+
+      this.sock.ev.on('groups.update', (updates) => {
+        void this.handleGroupsUpdate(updates);
+      });
+    } finally {
+      this.isConnecting = false;
+    }
   }
 
   /**
@@ -375,6 +390,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       this.setConnectionInfo({ status: 'close' });
 
       const isLoggedOut = statusCode === DisconnectReason.loggedOut;
+      const isRestartRequired = statusCode === DisconnectReason.restartRequired;
 
       if (isLoggedOut) {
         this.logger.warn(
@@ -388,6 +404,14 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
             void this.connect();
           }, 1500);
         }
+      } else if (isRestartRequired && !this.isShuttingDown) {
+        this.logger.log(
+          'WhatsApp requested a socket restart (e.g. after QR pairing) — reconnecting...',
+        );
+        this.reconnectAttempts = 0;
+        this.reconnectTimer = setTimeout(() => {
+          void this.connect();
+        }, 500);
       } else if (!this.isShuttingDown) {
         // Any other disconnect reason — auto-reconnect with exponential backoff
         this.scheduleReconnect();
@@ -455,9 +479,12 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   private startUnavailablePresenceInterval(): void {
     this.stopUnavailablePresenceInterval();
     void this.sendUnavailablePresence();
-    this.unavailablePresenceTimer = setInterval(() => {
-      void this.sendUnavailablePresence();
-    }, 2 * 60 * 1000);
+    this.unavailablePresenceTimer = setInterval(
+      () => {
+        void this.sendUnavailablePresence();
+      },
+      2 * 60 * 1000,
+    );
   }
 
   /**
@@ -513,16 +540,24 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     const jid = msg.key.remoteJid;
     if (!jid) return;
 
-    // Skip broadcast/status messages
+    // Skip broadcast/status/newsletter messages
     if (isJidBroadcast(jid)) return;
     if (jid === 'status@broadcast') return;
+    if (isJidNewsletter(jid) || jid.endsWith('@newsletter')) return;
 
     // ── ISSUE 3: Skip group messages entirely ────────────────────────────────
     // Group JIDs end in @g.us. We only handle 1:1 private chats.
     if (isJidGroup(jid)) return;
 
     const baileysId = msg.key.id ?? '';
-    const fromMe = msg.key.fromMe ?? false;
+    const rawFromMe = msg.key.fromMe ?? false;
+    const sentOverride = baileysId
+      ? this.backendSentOverrides.get(baileysId)
+      : undefined;
+    const isBackendSent = baileysId
+      ? this.backendSentMessageIds.has(baileysId)
+      : false;
+    const fromMe = sentOverride?.fromMe ?? rawFromMe;
     const timestamp = String(
       typeof msg.messageTimestamp === 'number'
         ? msg.messageTimestamp
@@ -533,12 +568,14 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     // ── BUG 2: senderJid — WHO sent the message (not used as chatId) ──────
     // For group messages: msg.key.participant holds the sender's JID
     // For 1:1 messages:  participant is undefined; sender is remoteJid itself
-    const senderJid = fromMe
-      ? 'me'
-      : (msg.key.participant ?? jid);
+    const senderJid =
+      sentOverride?.senderJid ?? (fromMe ? 'me' : (msg.key.participant ?? jid));
 
     // Upsert the chat record — always keyed by remoteJid (jid), never by participant
-    await this.upsertChat(jid, msg);
+    await this.upsertChat(jid, {
+      ...msg,
+      key: { ...msg.key, fromMe },
+    });
 
     // ── BUG 1: Capture pushName as a low-priority fallback display name ───
     // pushName is sent by the remote party and is UNTRUSTED — it must never
@@ -549,9 +586,16 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       await this.upsertContactPushName(contactJid, msg.pushName);
     }
 
-    // Extract message content (also handles view-once unwrapping)
-    const { messageType, body, mediaUrl, mimetype, fileName, wasViewOnce } =
-      this.extractMessageContent(msg);
+    // Extract message content (also handles view-once and deviceSentMessage unwrapping)
+    const {
+      messageType,
+      body,
+      mediaUrl,
+      mimetype,
+      fileName,
+      wasViewOnce,
+      quotedStanzaId,
+    } = this.extractMessageContent(msg);
 
     // Download and store media if present.
     // For view-once messages: download immediately without waiting for the
@@ -600,7 +644,11 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       },
       update: {
         status: MessageStatus.SENT,
-        senderJid,
+        ...(sentOverride
+          ? { fromMe, senderJid }
+          : !isBackendSent
+            ? { senderJid }
+            : {}),
         // Upgrade UNKNOWN → correct type when Baileys replays the message
         ...(messageType !== MessageType.UNKNOWN && {
           messageType,
@@ -630,7 +678,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
         ? `/media/${path.basename(saved.mediaLocalPath)}`
         : null);
 
-    // Emit real-time event to connected Flutter clients
+    // Emit real-time event to connected clients
     this.events.emit('message.new', {
       id: saved.id,
       baileysId: saved.baileysId,
@@ -648,6 +696,45 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       senderJid: saved.senderJid,
       wasViewOnce: saved.wasViewOnce,
     });
+
+    // Never trigger AI or reply-routing on messages sent by our own backend.
+    if (isBackendSent) {
+      return;
+    }
+
+    // Forward incoming 1:1 text messages to AI / self-chat reply handlers.
+    if (
+      messageType === MessageType.TEXT &&
+      body &&
+      body.trim().length > 0 &&
+      baileysId
+    ) {
+      const parsedTs = Number.parseInt(timestamp, 10);
+      const timestampSec = Number.isFinite(parsedTs)
+        ? parsedTs
+        : Math.floor(Date.now() / 1000);
+
+      if (!rawFromMe) {
+        this.events.emit('whatsapp.text.received', {
+          jid,
+          baileysId,
+          text: body.trim(),
+          timestampSec,
+          messageKey: msg.key,
+          quotedStanzaId,
+        });
+      } else if (this.isSelfJid(jid)) {
+        this.events.emit('whatsapp.self.text.received', {
+          jid,
+          canonicalJid: this.getCanonicalSelfJid() ?? jidNormalizedUser(jid),
+          baileysId,
+          text: body.trim(),
+          timestampSec,
+          messageKey: msg.key,
+          quotedStanzaId,
+        });
+      }
+    }
   }
 
   /**
@@ -811,9 +898,10 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
         // 2. Self-chosen display name (pushName / notify)
         const pushNameValue =
-          (typeof contact.notify === 'string' && contact.notify.trim().length > 0)
+          typeof contact.notify === 'string' && contact.notify.trim().length > 0
             ? contact.notify.trim()
-            : (typeof contact.verifiedName === 'string' && contact.verifiedName.trim().length > 0)
+            : typeof contact.verifiedName === 'string' &&
+                contact.verifiedName.trim().length > 0
               ? contact.verifiedName.trim()
               : null;
 
@@ -846,7 +934,10 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
         }
 
         // Update self-chosen WhatsApp display name (notify)
-        if (typeof update.notify === 'string' && update.notify.trim().length > 0) {
+        if (
+          typeof update.notify === 'string' &&
+          update.notify.trim().length > 0
+        ) {
           await this.upsertContactPushName(update.id, update.notify.trim());
         }
 
@@ -897,7 +988,11 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       if (!update.id) continue;
       try {
         if (update.subject) {
-          await this.upsertContact(update.id, update.subject, NameSource.GROUP_SUBJECT);
+          await this.upsertContact(
+            update.id,
+            update.subject,
+            NameSource.GROUP_SUBJECT,
+          );
         }
       } catch (err) {
         this.logger.error(
@@ -928,7 +1023,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       const existingPriority = existing?.nameSource
         ? (NAME_SOURCE_PRIORITY[existing.nameSource] ?? 0)
         : 0;
-      const pushNamePriority = NAME_SOURCE_PRIORITY[NameSource.WHATSAPP_PUSHNAME];
+      const pushNamePriority =
+        NAME_SOURCE_PRIORITY[NameSource.WHATSAPP_PUSHNAME];
 
       // If existing contact already has a higher priority name (e.g. phone_contact or group_subject),
       // store pushName in pushName/notify column for reference, but NEVER overwrite the 'name' or 'nameSource' column.
@@ -987,7 +1083,8 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       ? (NAME_SOURCE_PRIORITY[existing.nameSource] ?? 0)
       : 0;
 
-    const shouldUpdateName = name !== null && incomingPriority >= existingPriority;
+    const shouldUpdateName =
+      name !== null && incomingPriority >= existingPriority;
 
     await this.prisma.contact.upsert({
       where: { jid },
@@ -1034,48 +1131,68 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     mimetype?: string;
     fileName?: string;
     wasViewOnce: boolean;
+    quotedStanzaId?: string;
   } {
     let m = msg.message;
     if (!m) return { messageType: MessageType.UNKNOWN, wasViewOnce: false };
 
-    // ── Unwrap view-once containers ───────────────────────────────────────
-    // WhatsApp uses several proto formats for view-once depending on client version:
-    //   1. viewOnceMessage / viewOnceMessageV2 / viewOnceMessageV2Extension wrappers
-    //   2. imageMessage.viewOnce === true  (newer clients — no outer wrapper)
-    //   3. ephemeralMessage outer wrapper (some clients double-wrap)
     let wasViewOnce = false;
 
-    // Unwrap ephemeralMessage outer wrapper first (some clients use this)
-    const ephemeralInner = (m as any).ephemeralMessage?.message;
-    if (ephemeralInner) {
-      m = ephemeralInner;
+    // Unwrap container wrappers (deviceSentMessage, ephemeralMessage, view-once, etc.)
+    for (let depth = 0; depth < 6 && m; depth++) {
+      const current = m as any;
+      if (current.deviceSentMessage?.message) {
+        m = current.deviceSentMessage.message;
+        continue;
+      }
+      if (current.ephemeralMessage?.message) {
+        m = current.ephemeralMessage.message;
+        continue;
+      }
+      if (current.documentWithCaptionMessage?.message) {
+        m = current.documentWithCaptionMessage.message;
+        continue;
+      }
+      if (current.editedMessage?.message) {
+        m = current.editedMessage.message;
+        continue;
+      }
+
+      const viewOnceInner =
+        current.viewOnceMessage?.message ??
+        current.viewOnceMessageV2?.message ??
+        current.viewOnceMessageV2Extension?.message ??
+        null;
+
+      if (viewOnceInner) {
+        wasViewOnce = true;
+        m = viewOnceInner;
+        this.logger.log(
+          `Detected view-once (wrapper) [id=${msg.key.id}] — ${this.saveViewOnceMedia ? 'capturing media' : 'media capture disabled by config'}`,
+        );
+        continue;
+      }
+
+      break;
     }
 
-    // Unwrap explicit view-once container wrappers (all known variants)
-    // m is guaranteed non-null here since we bailed out above if it was null
-    const currentM = m!;
-    const viewOnceInner =
-      currentM.viewOnceMessage?.message ??
-      currentM.viewOnceMessageV2?.message ??
-      (currentM as any).viewOnceMessageV2Extension?.message ??
-      null;
-
-    if (viewOnceInner) {
-      wasViewOnce = true;
-      m = viewOnceInner!;
-      this.logger.log(
-        `Detected view-once (wrapper) [id=${msg.key.id}] — ${this.saveViewOnceMedia ? 'capturing media' : 'media capture disabled by config'}`,
-      );
-    }
     // Guard: if the unwrapped inner message is somehow empty, bail out early
     if (!m) return { messageType: MessageType.UNKNOWN, wasViewOnce };
     // ─────────────────────────────────────────────────────────────────────
+
+    const quotedStanzaId =
+      m.extendedTextMessage?.contextInfo?.stanzaId ??
+      m.imageMessage?.contextInfo?.stanzaId ??
+      m.videoMessage?.contextInfo?.stanzaId ??
+      m.documentMessage?.contextInfo?.stanzaId ??
+      undefined;
 
     if (m.conversation || m.extendedTextMessage) {
       return {
         messageType: MessageType.TEXT,
         body: m.conversation ?? m.extendedTextMessage?.text ?? undefined,
         wasViewOnce,
+        quotedStanzaId,
       };
     }
     if (m.imageMessage) {
@@ -1229,24 +1346,91 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   async sendTextMessage(
     jid: string,
     text: string,
+    options?: {
+      quoted?: WAMessage;
+      persistOverride?: { fromMe?: boolean; senderJid?: string };
+    },
   ): Promise<WAMessage | undefined> {
     this.ensureConnected();
 
-    // ── PRESENCE: composing update intentionally NOT sent ─────────────────
-    // Standard pattern: await this.sock.sendPresenceUpdate('composing', jid)
-    // We deliberately skip this to prevent the "typing..." indicator from
-    // appearing in the recipient's WhatsApp.
-    // ─────────────────────────────────────────────────────────────────────
+    const messageId = generateMessageIDV2(this.sock?.user?.id);
+    this.registerBackendSentId(messageId, options?.persistOverride);
 
-    const result = await this.sock!.sendMessage(jid, { text });
-
-    // ── PRESENCE: 'paused' update intentionally NOT sent ──────────────────
-    // ─────────────────────────────────────────────────────────────────────
+    const result = await this.sock!.sendMessage(
+      jid,
+      { text },
+      {
+        messageId,
+        ...(options?.quoted ? { quoted: options.quoted } : {}),
+      },
+    );
 
     if (result) {
       await this.persistMessage(result);
     }
     return result;
+  }
+
+  getSelfJidCandidates(): { pnJid: string | null; lidJid: string | null } {
+    const me = this.sock?.user ?? this.sock?.authState?.creds?.me;
+
+    const pnJid = me?.id ? jidNormalizedUser(me.id) : null;
+    const lidJid = me?.lid ? jidNormalizedUser(me.lid) : null;
+    return { pnJid, lidJid };
+  }
+
+  getSelfChatTargetJid(): string | null {
+    const configured = this.config.get<string>('whatsapp.selfJid')?.trim();
+    if (configured) {
+      return jidNormalizedUser(configured);
+    }
+    const { pnJid, lidJid } = this.getSelfJidCandidates();
+    return pnJid ?? lidJid;
+  }
+
+  getCanonicalSelfJid(): string | null {
+    const { pnJid, lidJid } = this.getSelfJidCandidates();
+    if (pnJid) return pnJid;
+    if (lidJid) return lidJid;
+    const configured = this.config.get<string>('whatsapp.selfJid')?.trim();
+    return configured ? jidNormalizedUser(configured) : null;
+  }
+
+  isSelfJid(jid: string): boolean {
+    const normalized = jidNormalizedUser(jid);
+    const { pnJid, lidJid } = this.getSelfJidCandidates();
+    const configured = this.config.get<string>('whatsapp.selfJid')?.trim();
+    const configuredNormalized = configured
+      ? jidNormalizedUser(configured)
+      : null;
+
+    return (
+      (pnJid !== null && normalized === pnJid) ||
+      (lidJid !== null && normalized === lidJid) ||
+      (configuredNormalized !== null && normalized === configuredNormalized)
+    );
+  }
+
+  isReadyToSend(): boolean {
+    return Boolean(this.sock && this.connectionInfo.status === 'open');
+  }
+
+  private registerBackendSentId(
+    id: string,
+    override?: { fromMe?: boolean; senderJid?: string },
+  ): void {
+    if (!id) return;
+    if (this.backendSentMessageIds.size >= this.MAX_TRACKED_SENT_IDS) {
+      const oldest = this.backendSentMessageIds.values().next().value;
+      if (oldest) {
+        this.backendSentMessageIds.delete(oldest);
+        this.backendSentOverrides.delete(oldest);
+      }
+    }
+    this.backendSentMessageIds.add(id);
+    if (override) {
+      this.backendSentOverrides.set(id, override);
+    }
   }
 
   /**
@@ -1358,6 +1542,38 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     });
   }
 
+  /**
+   * Sends a typing ('composing') or 'paused' presence indicator for 1:1 replies.
+   */
+  async sendTypingState(jid: string, isTyping: boolean): Promise<void> {
+    if (!this.sock || this.connectionInfo.status !== 'open') return;
+    try {
+      await this.sock.sendPresenceUpdate(
+        isTyping ? 'composing' : 'paused',
+        jid,
+      );
+    } catch (err) {
+      this.logger.debug(
+        `Failed to update typing state [jid=${jid}]: ${(err as Error).message}`,
+      );
+    }
+  }
+
+  /**
+   * Sends a read receipt for a specific incoming message key.
+   */
+  async markMessageKeyAsRead(key: proto.IMessageKey): Promise<void> {
+    if (!this.sock || this.connectionInfo.status !== 'open') return;
+    if (!key.id || !key.remoteJid) return;
+    try {
+      await this.sock.readMessages([key]);
+    } catch (err) {
+      this.logger.debug(
+        `Failed to send read receipt [id=${key.id}]: ${(err as Error).message}`,
+      );
+    }
+  }
+
   // ─────────────────────────────────────────────────────────────────────────
   // Public API — Status / QR
   // ─────────────────────────────────────────────────────────────────────────
@@ -1366,6 +1582,7 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     if (
       this.connectionInfo.status === 'close' &&
       !this.isShuttingDown &&
+      !this.isConnecting &&
       !this.reconnectTimer
     ) {
       void this.connect();
@@ -1403,11 +1620,15 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   }
 
   private setConnectionInfo(info: Partial<ConnectionInfo>): void {
-    this.connectionInfo = {
+    const next: ConnectionInfo = {
       ...this.connectionInfo,
       ...info,
       updatedAt: new Date().toISOString(),
     };
+    if (info.status && info.status !== 'qr') {
+      delete next.qr;
+    }
+    this.connectionInfo = next;
     this.events.emit('connection.status', this.connectionInfo);
   }
 

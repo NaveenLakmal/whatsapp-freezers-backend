@@ -1,13 +1,20 @@
 import { Module } from '@nestjs/common';
+import { AiModule } from '../modules/ai/ai.module';
+import { PortfolioWhatsAppSyncService } from './portfolio-whatsapp-sync.service';
+import { WhatsAppConversationService } from './whatsapp-conversation.service';
 import { WhatsAppService } from './whatsapp.service';
 
 @Module({
-  imports: [
-    // EventEmitter is used internally by WhatsAppService to broadcast
-    // message.new and connection.status events to the WebSocket gateway.
-    // It is registered globally in AppModule, so we just import here for clarity.
+  imports: [AiModule],
+  providers: [
+    WhatsAppService,
+    WhatsAppConversationService,
+    PortfolioWhatsAppSyncService,
   ],
-  providers: [WhatsAppService],
-  exports: [WhatsAppService],
+  exports: [
+    WhatsAppService,
+    WhatsAppConversationService,
+    PortfolioWhatsAppSyncService,
+  ],
 })
 export class WhatsAppModule {}

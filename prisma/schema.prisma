@@ -146,3 +146,85 @@ model MediaFile {
 
   @@map("media_files")
 }
+
+// =============================================================================
+// Multi-User AI Portfolio & WhatsApp Unified Conversation Models
+// =============================================================================
+
+enum ChatChannel {
+  portfolio
+  whatsapp
+}
+
+enum ConversationStatus {
+  active
+  closed
+}
+
+enum ConversationSender {
+  visitor
+  user
+  bot
+}
+
+model Visitor {
+  id            String           @id @default(uuid())
+  createdAt     DateTime         @default(now())
+  lastSeenAt    DateTime         @default(now())
+  sessions      VisitorSession[]
+  conversations Conversation[]
+
+  @@map("visitors")
+}
+
+model VisitorSession {
+  id        String    @id @default(uuid())
+  visitorId String
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  createdAt DateTime  @default(now())
+  visitor   Visitor   @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  @@index([visitorId])
+  @@index([expiresAt])
+  @@map("visitor_sessions")
+}
+
+model Conversation {
+  id             String                @id @default(uuid())
+  visitorId      String?
+  channel        ChatChannel
+  externalUserId String?
+  status         ConversationStatus    @default(active)
+  createdAt      DateTime              @default(now())
+  updatedAt      DateTime              @updatedAt
+  visitor        Visitor?              @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+  messages       ConversationMessage[]
+
+  @@unique([channel, externalUserId])
+  @@index([visitorId])
+  @@index([channel])
+  @@index([externalUserId])
+  @@index([createdAt])
+  @@map("conversations")
+}
+
+model ConversationMessage {
+  id                String             @id @default(uuid())
+  conversationId    String
+  sender            ConversationSender
+  message           String
+  externalMessageId String?            @unique
+  syncedWaMessageId String?            @unique
+  syncedAt          DateTime?
+  clientMessageId   String?
+  createdAt         DateTime           @default(now())
+  conversation      Conversation       @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([conversationId, clientMessageId])
+  @@index([conversationId])
+  @@index([conversationId, createdAt])
+  @@index([createdAt])
+  @@map("conversation_messages")
+}
