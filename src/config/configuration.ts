@@ -8,6 +8,11 @@ function parseIntEnv(value: string | undefined, fallback: number): number {
   return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
 }
 
+function parseFloatEnv(value: string | undefined, fallback: number): number {
+  const parsed = Number.parseFloat(value ?? '');
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
 function parseBoolEnv(value: string | undefined, fallback: boolean): boolean {
   if (value === undefined || value.trim() === '') return fallback;
   return value.trim().toLowerCase() === 'true';
@@ -156,6 +161,19 @@ export default () => {
       sessionRateLimitMax: parseIntEnv(
         process.env.PORTFOLIO_CHAT_SESSION_RATE_LIMIT_MAX,
         30,
+      ),
+    },
+
+    calling: {
+      enabled: parseBoolEnv(process.env.WHATSAPP_CALLING_ENABLED, true),
+      maxDurationMs: parseIntEnv(
+        process.env.CALL_MAX_DURATION_MS,
+        15 * 60 * 1000,
+      ),
+      ringTimeoutMs: parseIntEnv(process.env.CALL_RING_TIMEOUT_MS, 45 * 1000),
+      feederBufferSeconds: parseFloatEnv(
+        process.env.CALL_FEEDER_BUFFER_SECONDS,
+        0.6,
       ),
     },
   };

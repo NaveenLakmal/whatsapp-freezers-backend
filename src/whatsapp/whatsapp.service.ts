@@ -27,6 +27,7 @@ import * as crypto from 'crypto';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { PrismaService } from '../prisma/prisma.service';
 import { BaileysAuthStore } from './baileys-auth.store';
+import type { WhatsAppClient } from 'whatsapp-call-bridge';
 
 // String enums matching the values stored in the DB (see schema.prisma comments)
 const MessageType = {
@@ -155,6 +156,9 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
   private readonly authStateDir: string;
   private readonly mediaUploadDir: string;
   private readonly saveViewOnceMedia: boolean;
+  private callingClient: WhatsAppClient | null = null;
+  private callingClientInitPromise: Promise<WhatsAppClient | null> | null =
+    null;
 
   constructor(
     private readonly config: ConfigService,
@@ -185,6 +189,13 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
     }
+    this.events.emit('whatsapp.socket.close');
+    try {
+      this.callingClient?.disconnect();
+    } catch {
+      // Ignore calling client teardown errors on shutdown.
+    }
+    this.callingClient = null;
     this.sock?.end(undefined);
     this.logger.log('WhatsApp socket closed.');
   }
@@ -373,10 +384,17 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
       // WhatsApp knows this session is in background mode. Your status will
       // ONLY show "Online" when you actively open WhatsApp on your phone.
       this.startUnavailablePresenceInterval();
+      void this.initializeCallingClient();
     }
 
     if (connection === 'close') {
       this.stopUnavailablePresenceInterval();
+      this.events.emit('whatsapp.socket.close');
+      try {
+        this.callingClient?.detachSocket();
+      } catch {
+        // Ignore VoIP socket detach errors on close.
+      }
 
       const statusCode = (lastDisconnect?.error as Boom)?.output?.statusCode;
       const reason =
@@ -1413,6 +1431,74 @@ export class WhatsAppService implements OnModuleInit, OnModuleDestroy {
 
   isReadyToSend(): boolean {
     return Boolean(this.sock && this.connectionInfo.status === 'open');
+  }
+
+  /**
+   * Returns the attached VoIP calling client bound to the active Baileys socket.
+   * Reuses the existing authenticated WhatsApp connection without creating a
+   * duplicate socket or exposing session credentials.
+   */
+  async getCallingClient(): Promise<WhatsAppClient> {
+    this.ensureConnected();
+
+    if (this.callingClient?.isReady()) {
+      return this.callingClient;
+    }
+
+    const client = await this.initializeCallingClient();
+    if (!client || !client.isReady()) {
+      throw new Error(
+        'WhatsApp VoIP calling engine is not ready. Please try again shortly.',
+      );
+    }
+    return client;
+  }
+
+  private async initializeCallingClient(): Promise<WhatsAppClient | null> {
+    const enabled = this.config.get<boolean>('calling.enabled') ?? true;
+    if (!enabled || !this.sock || this.connectionInfo.status !== 'open') {
+      return null;
+    }
+
+    if (this.callingClient?.isReady()) {
+      return this.callingClient;
+    }
+
+    if (this.callingClientInitPromise) {
+      return this.callingClientInitPromise;
+    }
+
+    const sockSnapshot = this.sock;
+    let initPromise: Promise<WhatsAppClient | null> | null = null;
+    initPromise = (async () => {
+      try {
+        const { WhatsAppClient: BridgeClient } =
+          await import('whatsapp-call-bridge');
+        if (!this.callingClient) {
+          const bufferSeconds =
+            this.config.get<number>('calling.feederBufferSeconds') ?? 0.6;
+          this.callingClient = new BridgeClient({
+            authDir: this.authStateDir,
+            feederOptions: { bufferSeconds },
+          });
+        }
+        await this.callingClient.attachSocket(sockSnapshot);
+        this.logger.log('📞 WhatsApp VoIP calling engine attached and ready.');
+        return this.callingClient;
+      } catch (err) {
+        this.logger.warn(
+          `Failed to initialize WhatsApp VoIP calling engine: ${(err as Error).message}`,
+        );
+        return null;
+      } finally {
+        if (this.callingClientInitPromise === initPromise) {
+          this.callingClientInitPromise = null;
+        }
+      }
+    })();
+
+    this.callingClientInitPromise = initPromise;
+    return initPromise;
   }
 
   private registerBackendSentId(

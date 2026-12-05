@@ -58,6 +58,7 @@ async function bootstrap() {
   logger.log(
     `💬 Portfolio Chat WS namespace: ws://0.0.0.0:${port}/portfolio-chat`,
   );
+  logger.log(`📞 Calling WS namespace: ws://0.0.0.0:${port}/calling`);
   logger.log(`💓 Health check at: GET http://0.0.0.0:${port}/health`);
 }
 

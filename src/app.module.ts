@@ -10,6 +10,7 @@ import { ConnectionModule } from './connection/connection.module';
 import { EventsModule } from './events/events.module';
 import { MediaModule } from './media/media.module';
 import { AiModule } from './modules/ai/ai.module';
+import { CallingModule } from './modules/calling/calling.module';
 import { PortfolioChatModule } from './modules/portfolio-chat/portfolio-chat.module';
 
 import { AppController } from './app.controller';
@@ -45,6 +46,7 @@ import { AppService } from './app.service';
     // ── Feature Modules ───────────────────────────────────────────────────
     AiModule,
     PortfolioChatModule,
+    CallingModule,
     WhatsAppModule,
     ChatsModule,
     ConnectionModule,
